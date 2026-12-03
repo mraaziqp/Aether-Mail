@@ -105,6 +105,24 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   is_active boolean DEFAULT true NOT NULL,
   created_at timestamp DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS nas_storage_config (
+  id text PRIMARY KEY NOT NULL,
+  protocol text DEFAULT 'sftp' NOT NULL,
+  host text DEFAULT '' NOT NULL,
+  port integer DEFAULT 22 NOT NULL,
+  username text DEFAULT '' NOT NULL,
+  password_enc text,
+  base_path text DEFAULT '/share/Public/aethermail-data' NOT NULL,
+  auto_sync boolean DEFAULT true NOT NULL,
+  status text DEFAULT 'disconnected' NOT NULL,
+  last_connected_at timestamp,
+  last_synced_at timestamp,
+  last_sync_count integer DEFAULT 0 NOT NULL,
+  last_sync_bytes bigint DEFAULT 0 NOT NULL,
+  last_error text,
+  updated_at timestamp DEFAULT now()
+);
 `;
 
 /**
@@ -114,7 +132,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
  * running it on every serverless cold start stalls live queries on `emails`
  * and can deadlock with them.
  */
-const SCHEMA_VERSION = 'aethermail-schema:2026-10-14';
+const SCHEMA_VERSION = 'aethermail-schema:2026-12-03';
 
 async function migrateIfNeeded() {
   const { rows } = await pool.query<{ v: string | null }>(

@@ -624,6 +624,84 @@ export async function createApp() {
     });
   });
 
+  // ---------------------------------------------------------------------------
+  // NAS Data Storage (data-only archive/sync; app never runs on NAS)
+  // ---------------------------------------------------------------------------
+
+  app.get(
+    '/api/nas/status',
+    asyncRoute(async (_req, res) => {
+      const { getPublicNasStatus } = await import('./src/lib/nas-storage.ts');
+      res.json({ success: true, nas: await getPublicNasStatus() });
+    })
+  );
+
+  app.post(
+    '/api/nas/login',
+    asyncRoute(async (req, res) => {
+      const { loginAndSaveNasConfig } = await import('./src/lib/nas-storage.ts');
+      const { protocol, host, port, username, password, basePath, autoSync } = req.body ?? {};
+      try {
+        const result = await loginAndSaveNasConfig({
+          protocol,
+          host,
+          port: port !== undefined && port !== '' ? Number(port) : undefined,
+          username,
+          password,
+          basePath,
+          autoSync,
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'NAS login failed' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/nas/test',
+    asyncRoute(async (_req, res) => {
+      const { testSavedNasConnection } = await import('./src/lib/nas-storage.ts');
+      try {
+        res.json(await testSavedNasConnection());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'NAS connection test failed' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/nas/sync',
+    asyncRoute(async (_req, res) => {
+      const { syncDataToNas } = await import('./src/lib/nas-storage.ts');
+      try {
+        res.json(await syncDataToNas());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'NAS data sync failed' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/nas/restore',
+    asyncRoute(async (_req, res) => {
+      const { restoreDataFromNas } = await import('./src/lib/nas-storage.ts');
+      try {
+        res.json(await restoreDataFromNas());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'NAS restore failed' });
+      }
+    })
+  );
+
+  app.post(
+    '/api/nas/logout',
+    asyncRoute(async (_req, res) => {
+      const { disconnectNas } = await import('./src/lib/nas-storage.ts');
+      res.json(await disconnectNas());
+    })
+  );
+
   // Uniform JSON errors for anything thrown in a route.
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     console.error('API error:', err);

@@ -227,7 +227,11 @@ export function startBackgroundSync() {
   const tick = async () => {
     try {
       const res = await syncAllAccounts({ budgetMs: Math.max(20_000, intervalMs - 5_000) });
-      if (res.imported > 0) console.log(`[sync] imported ${res.imported} message(s) in ${res.durationMs}ms`);
+      if (res.imported > 0) {
+        console.log(`[sync] imported ${res.imported} message(s) in ${res.durationMs}ms`);
+        const { syncToNasIfEnabled } = await import('./nas-storage.ts');
+        void syncToNasIfEnabled();
+      }
       await refreshWatchers();
     } catch (err) {
       console.warn('[sync] background sync failed:', (err as Error).message);
@@ -267,7 +271,11 @@ function watchInbox(acc: Account, password: string) {
       const [fresh] = await db.select().from(accounts).where(eq(accounts.id, acc.id));
       if (fresh) {
         const r = await syncOneAccount(fresh, { force: true }).catch(() => null);
-        if (r?.imported) console.log(`[idle] ${acc.email_address}: +${r.imported}`);
+        if (r?.imported) {
+          console.log(`[idle] ${acc.email_address}: +${r.imported}`);
+          const { syncToNasIfEnabled } = await import('./nas-storage.ts');
+          void syncToNasIfEnabled();
+        }
       }
     }, 1500);
   };

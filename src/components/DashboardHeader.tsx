@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Search, Sparkles, RefreshCw, Bell, BellOff, Menu, X, Mail, WifiOff, Bot } from 'lucide-react';
+import { Search, Sparkles, RefreshCw, Bell, BellOff, Menu, X, Mail, WifiOff, Bot, HardDrive } from 'lucide-react';
 import type { SessionUser } from '../types.ts';
 import { relativeTime, iconButton, Kbd } from './ui.tsx';
 
@@ -24,6 +24,8 @@ interface HeaderProps {
   onOpenMobileNav: () => void;
   onOpenHealth: () => void;
   onOpenSettings?: () => void;
+  onOpenNas?: () => void;
+  nasConnected?: boolean;
 }
 
 export function DashboardHeader(p: HeaderProps) {
@@ -100,6 +102,22 @@ export function DashboardHeader(p: HeaderProps) {
       </form>
 
       <div className="flex items-center gap-2 ml-auto">
+        {p.onOpenNas && (
+          <button
+            type="button"
+            onClick={p.onOpenNas}
+            className={`hidden sm:inline-flex items-center gap-2 h-9 px-3 rounded-xl border text-xs transition group ${
+              p.nasConnected
+                ? 'border-emerald-500/30 bg-emerald-500/[0.06] hover:bg-emerald-500/[0.12] hover:border-emerald-500/45'
+                : 'border-[#252b3b] bg-[#0f1117] hover:bg-[#151926] hover:border-cyan-500/35'
+            }`}
+            title={p.nasConnected ? 'NAS Data Storage: Connected' : 'Sign in to NAS Data Storage'}
+          >
+            <HardDrive className={`w-3.5 h-3.5 transition-transform group-hover:scale-110 ${p.nasConnected ? 'text-emerald-300' : 'text-zinc-400 group-hover:text-cyan-300'}`} />
+            <span className="text-zinc-200 font-medium">NAS</span>
+            <span className={`w-1.5 h-1.5 rounded-full ${p.nasConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400/80'}`} />
+          </button>
+        )}
         {p.onOpenSettings && (
           <button
             onClick={p.onOpenSettings}

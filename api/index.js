@@ -21,11 +21,12 @@ __export(schema_exports, {
   emailsRelations: () => emailsRelations,
   mailboxes: () => mailboxes,
   mailboxesRelations: () => mailboxesRelations,
+  nas_storage_config: () => nas_storage_config,
   sync_state: () => sync_state
 });
-import { pgTable, text, boolean, timestamp, jsonb, bigint, index, uniqueIndex, primaryKey } from "drizzle-orm/pg-core";
+import { pgTable, text, boolean, timestamp, jsonb, bigint, integer, index, uniqueIndex, primaryKey } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
-var accounts, emails, sync_state, accountsRelations, emailsRelations, api_keys, domains, mailboxes, agent_keys, domainsRelations, mailboxesRelations;
+var accounts, emails, sync_state, accountsRelations, emailsRelations, api_keys, domains, mailboxes, agent_keys, nas_storage_config, domainsRelations, mailboxesRelations;
 var init_schema = __esm({
   "src/db/schema.ts"() {
     accounts = pgTable("accounts", {
@@ -136,6 +137,25 @@ var init_schema = __esm({
       // super_admin, read_all, send_as_any
       last_active: timestamp("last_active"),
       created_at: timestamp("created_at").defaultNow()
+    });
+    nas_storage_config = pgTable("nas_storage_config", {
+      id: text("id").primaryKey(),
+      protocol: text("protocol").notNull().default("sftp"),
+      // 'sftp' | 'webdav' | 'local_mount'
+      host: text("host").notNull().default(""),
+      port: integer("port").notNull().default(22),
+      username: text("username").notNull().default(""),
+      password_enc: text("password_enc"),
+      base_path: text("base_path").notNull().default("/share/Public/aethermail-data"),
+      auto_sync: boolean("auto_sync").notNull().default(true),
+      status: text("status").notNull().default("disconnected"),
+      // 'connected' | 'disconnected' | 'error'
+      last_connected_at: timestamp("last_connected_at"),
+      last_synced_at: timestamp("last_synced_at"),
+      last_sync_count: integer("last_sync_count").notNull().default(0),
+      last_sync_bytes: bigint("last_sync_bytes", { mode: "number" }).notNull().default(0),
+      last_error: text("last_error"),
+      updated_at: timestamp("updated_at").defaultNow()
     });
     domainsRelations = relations(domains, ({ many }) => ({
       mailboxes: many(mailboxes)
@@ -764,10 +784,10 @@ var init_contacts = __esm({
 });
 
 // src/lib/resend.ts
-async function resendApi(path2, init = {}) {
+async function resendApi(path3, init = {}) {
   const key2 = process.env.RESEND_API_KEY?.trim();
   if (!key2) throw new Error("RESEND_API_KEY not set");
-  const res = await fetch(`${base()}${path2}`, {
+  const res = await fetch(`${base()}${path3}`, {
     method: init.method ?? "GET",
     headers: {
       Authorization: `Bearer ${key2}`,
@@ -1332,8 +1352,694 @@ var init_imap_sync = __esm({
   }
 });
 
+// src/lib/nas-storage.ts
+var nas_storage_exports = {};
+__export(nas_storage_exports, {
+  disconnectNas: () => disconnectNas,
+  getPublicNasStatus: () => getPublicNasStatus,
+  loginAndSaveNasConfig: () => loginAndSaveNasConfig,
+  restoreDataFromNas: () => restoreDataFromNas,
+  syncDataToNas: () => syncDataToNas,
+  syncToNasIfEnabled: () => syncToNasIfEnabled,
+  testSavedNasConnection: () => testSavedNasConnection
+});
+import fs from "node:fs/promises";
+import path from "node:path";
+import { Client as SshClient } from "ssh2";
+import { desc as desc4, eq as eq7 } from "drizzle-orm";
+function isPrivateHost(rawHost) {
+  const cleaned = rawHost.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0].trim().toLowerCase();
+  if (!cleaned) return false;
+  if (cleaned === "localhost" || cleaned.endsWith(".local")) return true;
+  if (/^127\./.test(cleaned) || /^10\./.test(cleaned) || /^192\.168\./.test(cleaned)) return true;
+  const m172 = cleaned.match(/^172\.(\d+)\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+function sanitizeBasePath(raw, protocol) {
+  const fallback = protocol === "local_mount" ? "/mnt/qnap-nas/aethermail-data" : protocol === "webdav" ? "/Public/aethermail-data" : "/share/Public/aethermail-data";
+  const trimmed = (raw || "").trim() || fallback;
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/$/, "") || "/";
+  if (normalized.split("/").some((seg) => seg === "..")) {
+    throw new Error('Data directory path cannot contain ".." traversal segments.');
+  }
+  return normalized.startsWith("/") ? normalized : `/${normalized}`;
+}
+function defaultPort(protocol, host) {
+  if (protocol === "sftp") return 22;
+  if (protocol === "webdav") return host.trim().toLowerCase().startsWith("https://") ? 443 : 8080;
+  return 0;
+}
+function assertReachableFromRuntime(target) {
+  if (!process.env.VERCEL) return;
+  if (target.protocol === "local_mount") {
+    throw new Error(
+      "Local mount paths are only accessible from your local server (http://localhost:3007). From mail.arpcloudsolutions.co.za, use WebDAV over a public HTTPS tunnel URL (e.g. Cloudflare Tunnel) or sign in via http://localhost:3007 on your LAN."
+    );
+  }
+  if (isPrivateHost(target.host)) {
+    throw new Error(
+      `Vercel's cloud runtime cannot reach private LAN address "${target.host}" directly. From mail.arpcloudsolutions.co.za, enter your NAS's public HTTPS WebDAV tunnel URL (or open http://localhost:3007 on your LAN for direct SFTP).`
+    );
+  }
+}
+async function openSftpDriver(target) {
+  const conn = new SshClient();
+  const sftp = await new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try {
+        conn.end();
+      } catch {
+      }
+      reject(err);
+    };
+    conn.on("ready", () => {
+      conn.sftp((err, sftpClient) => {
+        if (err) return fail(err);
+        if (settled) return;
+        settled = true;
+        resolve(sftpClient);
+      });
+    }).on("keyboard-interactive", (_name, _instructions, _lang, prompts, finish) => {
+      finish(prompts.map(() => target.password));
+    }).on("error", (err) => fail(err)).connect({
+      host: target.host.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0],
+      port: target.port || 22,
+      username: target.username,
+      password: target.password,
+      tryKeyboard: true,
+      readyTimeout: 12e3
+    });
+  });
+  const remotePath = (filename) => `${target.basePath.replace(/\/$/, "")}/${filename.replace(/^\/+/, "")}`;
+  const mkdirOne = (dir) => new Promise((resolve, reject) => {
+    sftp.mkdir(dir, (err) => {
+      if (!err) return resolve();
+      sftp.stat(dir, (statErr, stats) => {
+        if (!statErr && stats.isDirectory()) return resolve();
+        reject(err);
+      });
+    });
+  });
+  const writeRaw = (dest, buf) => new Promise((resolve, reject) => {
+    const stream = sftp.createWriteStream(dest, { flags: "w" });
+    stream.on("error", reject);
+    stream.on("close", () => resolve());
+    stream.end(buf);
+  });
+  const unlinkQuiet = (dest) => new Promise((resolve) => {
+    sftp.unlink(dest, () => resolve());
+  });
+  const renameSafe = (from, to) => new Promise((resolve, reject) => {
+    sftp.rename(from, to, (err) => {
+      if (!err) return resolve();
+      sftp.unlink(to, () => {
+        sftp.rename(from, to, (err2) => err2 ? reject(err2) : resolve());
+      });
+    });
+  });
+  return {
+    async ensureDir() {
+      const parts = target.basePath.split("/").filter(Boolean);
+      let current = "";
+      for (const part of parts) {
+        current += `/${part}`;
+        await mkdirOne(current);
+      }
+    },
+    async writeFile(filename, content) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      const finalPath = remotePath(filename);
+      const tmpPath = `${finalPath}.tmp-${Date.now()}`;
+      await writeRaw(tmpPath, buf);
+      try {
+        await renameSafe(tmpPath, finalPath);
+      } catch {
+        await writeRaw(finalPath, buf);
+        await unlinkQuiet(tmpPath);
+      }
+    },
+    async readFile(filename) {
+      const targetPath = remotePath(filename);
+      return new Promise((resolve, reject) => {
+        const chunks = [];
+        const stream = sftp.createReadStream(targetPath);
+        stream.on("data", (chunk) => chunks.push(chunk));
+        stream.on("end", () => resolve(Buffer.concat(chunks)));
+        stream.on("error", (err) => {
+          if (err.code === 2 || /no such file/i.test(err.message)) return resolve(null);
+          reject(err);
+        });
+      });
+    },
+    async deleteFile(filename) {
+      await unlinkQuiet(remotePath(filename));
+    },
+    async close() {
+      try {
+        sftp.end();
+      } catch {
+      }
+      try {
+        conn.end();
+      } catch {
+      }
+    }
+  };
+}
+function buildWebDavOrigin(host, port) {
+  const trimmed = host.trim().replace(/\/+$/, "");
+  if (/^https?:\/\//i.test(trimmed)) {
+    const parsed = new URL(trimmed);
+    if (!parsed.port && port && port !== 80 && port !== 443) parsed.port = String(port);
+    return parsed.origin;
+  }
+  const scheme = port === 443 || port === 8081 ? "https" : "http";
+  const defaultP = scheme === "https" ? 443 : 80;
+  return port && port !== defaultP ? `${scheme}://${trimmed}:${port}` : `${scheme}://${trimmed}`;
+}
+async function openWebDavDriver(target) {
+  const origin = buildWebDavOrigin(target.host, target.port);
+  const authHeader = target.username || target.password ? `Basic ${Buffer.from(`${target.username}:${target.password}`, "utf8").toString("base64")}` : "";
+  const baseHeaders = authHeader ? { Authorization: authHeader } : {};
+  const urlFor = (relPath) => {
+    const encoded = relPath.split("/").filter(Boolean).map((s) => encodeURIComponent(s)).join("/");
+    return `${origin}/${encoded}`;
+  };
+  return {
+    async ensureDir() {
+      const parts = target.basePath.split("/").filter(Boolean);
+      let current = "";
+      for (const part of parts) {
+        current += `/${part}`;
+        const res = await fetch(urlFor(current), {
+          method: "MKCOL",
+          headers: baseHeaders,
+          signal: AbortSignal.timeout(12e3)
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`NAS WebDAV authentication failed (HTTP ${res.status}). Check username/password and WebDAV permissions.`);
+        }
+        if (![200, 201, 204, 301, 302, 405].includes(res.status)) {
+          throw new Error(`NAS WebDAV MKCOL ${current} failed (HTTP ${res.status}).`);
+        }
+      }
+    },
+    async writeFile(filename, content) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      const res = await fetch(urlFor(`${target.basePath}/${filename}`), {
+        method: "PUT",
+        headers: { ...baseHeaders, "Content-Type": "application/octet-stream" },
+        body: buf,
+        signal: AbortSignal.timeout(3e4)
+      });
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`NAS WebDAV denied write access (HTTP ${res.status}).`);
+      }
+      if (!res.ok) {
+        throw new Error(`NAS WebDAV PUT ${filename} failed (HTTP ${res.status}).`);
+      }
+    },
+    async readFile(filename) {
+      const res = await fetch(urlFor(`${target.basePath}/${filename}`), {
+        method: "GET",
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(3e4)
+      });
+      if (res.status === 404) return null;
+      if (res.status === 401 || res.status === 403) {
+        throw new Error(`NAS WebDAV denied read access (HTTP ${res.status}).`);
+      }
+      if (!res.ok) throw new Error(`NAS WebDAV GET ${filename} failed (HTTP ${res.status}).`);
+      return Buffer.from(await res.arrayBuffer());
+    },
+    async deleteFile(filename) {
+      await fetch(urlFor(`${target.basePath}/${filename}`), {
+        method: "DELETE",
+        headers: baseHeaders,
+        signal: AbortSignal.timeout(1e4)
+      }).catch(() => void 0);
+    },
+    async close() {
+    }
+  };
+}
+async function openLocalMountDriver(target) {
+  const dir = target.basePath;
+  return {
+    async ensureDir() {
+      await fs.mkdir(dir, { recursive: true });
+    },
+    async writeFile(filename, content) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      const dest = path.join(dir, filename);
+      const tmp = `${dest}.tmp-${Date.now()}`;
+      await fs.writeFile(tmp, buf);
+      await fs.rename(tmp, dest);
+    },
+    async readFile(filename) {
+      try {
+        return await fs.readFile(path.join(dir, filename));
+      } catch (err) {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      }
+    },
+    async deleteFile(filename) {
+      await fs.unlink(path.join(dir, filename)).catch(() => void 0);
+    },
+    async close() {
+    }
+  };
+}
+async function openDriver(target) {
+  assertReachableFromRuntime(target);
+  if (target.protocol === "sftp") return openSftpDriver(target);
+  if (target.protocol === "webdav") return openWebDavDriver(target);
+  return openLocalMountDriver(target);
+}
+async function loadRawConfig() {
+  const [row] = await db.select().from(nas_storage_config).where(eq7(nas_storage_config.id, CONFIG_ID)).limit(1);
+  return row ?? null;
+}
+function toPublicStatus(row) {
+  const runtime = process.env.VERCEL ? "vercel" : "local";
+  if (!row) {
+    return {
+      configured: false,
+      protocol: "sftp",
+      host: "192.168.31.201",
+      port: 22,
+      username: "",
+      hasPassword: false,
+      basePath: "/share/Public/aethermail-data",
+      autoSync: true,
+      status: "disconnected",
+      lastConnectedAt: null,
+      lastSyncedAt: null,
+      lastSyncCount: 0,
+      lastSyncBytes: 0,
+      lastError: null,
+      runtime
+    };
+  }
+  const protocol = ["sftp", "webdav", "local_mount"].includes(row.protocol) ? row.protocol : "sftp";
+  return {
+    configured: Boolean(row.host || row.protocol === "local_mount") && row.status !== "disconnected",
+    protocol,
+    host: row.host,
+    port: row.port,
+    username: row.username,
+    hasPassword: Boolean(row.password_enc),
+    basePath: row.base_path,
+    autoSync: row.auto_sync,
+    status: ["connected", "disconnected", "error"].includes(row.status) ? row.status : "disconnected",
+    lastConnectedAt: row.last_connected_at ? row.last_connected_at.toISOString() : null,
+    lastSyncedAt: row.last_synced_at ? row.last_synced_at.toISOString() : null,
+    lastSyncCount: row.last_sync_count ?? 0,
+    lastSyncBytes: Number(row.last_sync_bytes ?? 0),
+    lastError: row.last_error ?? null,
+    runtime
+  };
+}
+function resolveSavedTarget(row) {
+  const protocol = ["sftp", "webdav", "local_mount"].includes(row.protocol) ? row.protocol : "sftp";
+  let password = "";
+  if (row.password_enc) {
+    password = decryptSecret(row.password_enc);
+  }
+  return {
+    protocol,
+    host: row.host,
+    port: row.port || defaultPort(protocol, row.host),
+    username: row.username,
+    password,
+    basePath: sanitizeBasePath(row.base_path, protocol)
+  };
+}
+async function probeTarget(target) {
+  const started = Date.now();
+  const driver = await openDriver(target);
+  try {
+    await driver.ensureDir();
+    const probeName = `.aethermail-probe-${Date.now()}`;
+    await driver.writeFile(probeName, `ok:${(/* @__PURE__ */ new Date()).toISOString()}
+`);
+    await driver.deleteFile(probeName);
+    let manifest = null;
+    const rawManifest = await driver.readFile("manifest.json");
+    if (rawManifest) {
+      try {
+        manifest = JSON.parse(rawManifest.toString("utf8"));
+      } catch {
+        manifest = null;
+      }
+    }
+    return { latencyMs: Date.now() - started, manifest };
+  } finally {
+    await driver.close();
+  }
+}
+async function getPublicNasStatus() {
+  return toPublicStatus(await loadRawConfig());
+}
+async function loginAndSaveNasConfig(input) {
+  const protocol = ["sftp", "webdav", "local_mount"].includes(input.protocol) ? input.protocol : "sftp";
+  const existing = await loadRawConfig();
+  const host = protocol === "local_mount" ? "local" : (input.host ?? existing?.host ?? "").trim();
+  const port = Number(input.port) || defaultPort(protocol, host);
+  const username = protocol === "local_mount" ? "" : (input.username ?? existing?.username ?? "").trim();
+  const basePath = sanitizeBasePath(input.basePath ?? existing?.base_path, protocol);
+  const autoSync = typeof input.autoSync === "boolean" ? input.autoSync : existing?.auto_sync ?? true;
+  if (protocol !== "local_mount" && !host) {
+    throw new Error("NAS Host / IP is required (e.g. 192.168.31.201).");
+  }
+  if (protocol === "sftp" && !username) {
+    throw new Error("NAS Username is required for SFTP login.");
+  }
+  let plainPassword = typeof input.password === "string" && input.password.length > 0 ? input.password : "";
+  if (!plainPassword && existing?.password_enc && protocol !== "local_mount") {
+    plainPassword = decryptSecret(existing.password_enc);
+  }
+  if (protocol === "sftp" && !plainPassword) {
+    throw new Error("NAS Password is required for SFTP login.");
+  }
+  const target = {
+    protocol,
+    host,
+    port,
+    username,
+    password: plainPassword,
+    basePath
+  };
+  const { latencyMs, manifest } = await probeTarget(target);
+  const passwordEnc = plainPassword ? encryptSecret(plainPassword) : null;
+  const now = /* @__PURE__ */ new Date();
+  await db.insert(nas_storage_config).values({
+    id: CONFIG_ID,
+    protocol,
+    host,
+    port,
+    username,
+    password_enc: passwordEnc,
+    base_path: basePath,
+    auto_sync: autoSync,
+    status: "connected",
+    last_connected_at: now,
+    last_error: null,
+    updated_at: now
+  }).onConflictDoUpdate({
+    target: nas_storage_config.id,
+    set: {
+      protocol,
+      host,
+      port,
+      username,
+      password_enc: passwordEnc,
+      base_path: basePath,
+      auto_sync: autoSync,
+      status: "connected",
+      last_connected_at: now,
+      last_error: null,
+      updated_at: now
+    }
+  });
+  return {
+    success: true,
+    latencyMs,
+    manifest,
+    nas: await getPublicNasStatus()
+  };
+}
+async function testSavedNasConnection() {
+  const row = await loadRawConfig();
+  if (!row || row.status === "disconnected") {
+    throw new Error("NAS is not connected yet. Sign in with your NAS credentials first.");
+  }
+  const target = resolveSavedTarget(row);
+  try {
+    const { latencyMs, manifest } = await probeTarget(target);
+    await db.update(nas_storage_config).set({ status: "connected", last_connected_at: /* @__PURE__ */ new Date(), last_error: null, updated_at: /* @__PURE__ */ new Date() }).where(eq7(nas_storage_config.id, CONFIG_ID));
+    return {
+      success: true,
+      latencyMs,
+      manifest,
+      nas: await getPublicNasStatus()
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await db.update(nas_storage_config).set({ status: "error", last_error: msg, updated_at: /* @__PURE__ */ new Date() }).where(eq7(nas_storage_config.id, CONFIG_ID));
+    throw err;
+  }
+}
+async function syncDataToNas() {
+  if (syncInFlight) return syncInFlight;
+  const run = (async () => {
+    const row = await loadRawConfig();
+    if (!row || row.status === "disconnected") {
+      throw new Error("NAS is not connected. Sign into your NAS first.");
+    }
+    const started = Date.now();
+    const target = resolveSavedTarget(row);
+    const driver = await openDriver(target);
+    try {
+      await driver.ensureDir();
+      const [accRows, emailRows, syncRows, domainRows, mailboxRows] = await Promise.all([
+        db.select().from(accounts),
+        db.select().from(emails).orderBy(desc4(emails.received_at)),
+        db.select().from(sync_state),
+        db.select().from(domains),
+        db.select().from(mailboxes)
+      ]);
+      const accountsBuf = Buffer.from(JSON.stringify(accRows, null, 2), "utf8");
+      const emailsBuf = Buffer.from(emailRows.map((e) => JSON.stringify(e)).join("\n") + (emailRows.length ? "\n" : ""), "utf8");
+      const syncStateBuf = Buffer.from(JSON.stringify(syncRows, null, 2), "utf8");
+      const domainsBuf = Buffer.from(JSON.stringify(domainRows, null, 2), "utf8");
+      const mailboxesBuf = Buffer.from(JSON.stringify(mailboxRows, null, 2), "utf8");
+      const totalBytes = accountsBuf.length + emailsBuf.length + syncStateBuf.length + domainsBuf.length + mailboxesBuf.length;
+      const manifest = {
+        format: ARCHIVE_FORMAT,
+        syncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        sourceRuntime: process.env.VERCEL ? "vercel" : "local",
+        counts: {
+          accounts: accRows.length,
+          emails: emailRows.length,
+          syncState: syncRows.length,
+          domains: domainRows.length,
+          mailboxes: mailboxRows.length
+        },
+        totalBytes
+      };
+      await driver.writeFile("accounts.json", accountsBuf);
+      await driver.writeFile("emails.jsonl", emailsBuf);
+      await driver.writeFile("sync_state.json", syncStateBuf);
+      await driver.writeFile("domains.json", domainsBuf);
+      await driver.writeFile("mailboxes.json", mailboxesBuf);
+      await driver.writeFile("manifest.json", JSON.stringify(manifest, null, 2));
+      const now = /* @__PURE__ */ new Date();
+      await db.update(nas_storage_config).set({
+        status: "connected",
+        last_connected_at: now,
+        last_synced_at: now,
+        last_sync_count: emailRows.length,
+        last_sync_bytes: totalBytes,
+        last_error: null,
+        updated_at: now
+      }).where(eq7(nas_storage_config.id, CONFIG_ID));
+      return {
+        success: true,
+        durationMs: Date.now() - started,
+        manifest,
+        nas: await getPublicNasStatus()
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await db.update(nas_storage_config).set({ status: "error", last_error: msg, updated_at: /* @__PURE__ */ new Date() }).where(eq7(nas_storage_config.id, CONFIG_ID));
+      throw err;
+    } finally {
+      await driver.close();
+    }
+  })();
+  syncInFlight = run;
+  try {
+    return await run;
+  } finally {
+    syncInFlight = null;
+  }
+}
+function toDate(v) {
+  if (!v) return null;
+  const d = new Date(String(v));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+async function restoreDataFromNas() {
+  const row = await loadRawConfig();
+  if (!row || row.status === "disconnected") {
+    throw new Error("NAS is not connected. Sign into your NAS first.");
+  }
+  const started = Date.now();
+  const target = resolveSavedTarget(row);
+  const driver = await openDriver(target);
+  try {
+    const manifestBuf = await driver.readFile("manifest.json");
+    if (!manifestBuf) {
+      throw new Error(`No AetherMail data archive found in ${target.basePath} (manifest.json missing).`);
+    }
+    const manifest = JSON.parse(manifestBuf.toString("utf8"));
+    const [accountsBuf, emailsBuf, syncStateBuf, domainsBuf, mailboxesBuf] = await Promise.all([
+      driver.readFile("accounts.json"),
+      driver.readFile("emails.jsonl"),
+      driver.readFile("sync_state.json"),
+      driver.readFile("domains.json"),
+      driver.readFile("mailboxes.json")
+    ]);
+    const restored = { accounts: 0, emails: 0, syncState: 0, domains: 0, mailboxes: 0 };
+    if (accountsBuf) {
+      const list = JSON.parse(accountsBuf.toString("utf8"));
+      for (const a of list) {
+        await db.insert(accounts).values({
+          id: String(a.id),
+          provider: String(a.provider || "imap"),
+          email_address: String(a.email_address),
+          oauth_tokens: a.oauth_tokens ?? null,
+          sync_status: String(a.sync_status || "synced"),
+          created_at: toDate(a.created_at) ?? /* @__PURE__ */ new Date(),
+          display_name: a.display_name ? String(a.display_name) : null,
+          last_synced_at: toDate(a.last_synced_at),
+          last_sync_error: a.last_sync_error ? String(a.last_sync_error) : null
+        }).onConflictDoNothing();
+        restored.accounts++;
+      }
+    }
+    if (domainsBuf) {
+      const list = JSON.parse(domainsBuf.toString("utf8"));
+      for (const d of list) {
+        await db.insert(domains).values({
+          id: String(d.id),
+          domain_name: String(d.domain_name),
+          is_verified: Boolean(d.is_verified),
+          dkim_private_key: String(d.dkim_private_key || ""),
+          dkim_public_key: String(d.dkim_public_key || ""),
+          dns_mx_record: String(d.dns_mx_record || ""),
+          dns_spf_record: String(d.dns_spf_record || ""),
+          created_at: toDate(d.created_at) ?? /* @__PURE__ */ new Date()
+        }).onConflictDoNothing();
+        restored.domains++;
+      }
+    }
+    if (mailboxesBuf) {
+      const list = JSON.parse(mailboxesBuf.toString("utf8"));
+      for (const m of list) {
+        await db.insert(mailboxes).values({
+          id: String(m.id),
+          domain_id: String(m.domain_id),
+          email_address: String(m.email_address),
+          password_hash: String(m.password_hash || ""),
+          is_active: m.is_active !== false,
+          created_at: toDate(m.created_at) ?? /* @__PURE__ */ new Date()
+        }).onConflictDoNothing();
+        restored.mailboxes++;
+      }
+    }
+    if (emailsBuf) {
+      const lines = emailsBuf.toString("utf8").split(/\r?\n/).filter((l) => l.trim());
+      for (const line of lines) {
+        const e = JSON.parse(line);
+        await db.insert(emails).values({
+          id: String(e.id),
+          account_id: String(e.account_id),
+          thread_id: String(e.thread_id || e.id),
+          subject: String(e.subject || "(no subject)"),
+          sender: String(e.sender || ""),
+          body_snippet: String(e.body_snippet || ""),
+          full_body: String(e.full_body || ""),
+          category: String(e.category || "work"),
+          ai_summary: String(e.ai_summary || ""),
+          requires_alert: Boolean(e.requires_alert),
+          is_read: Boolean(e.is_read),
+          received_at: toDate(e.received_at) ?? /* @__PURE__ */ new Date(),
+          message_id: e.message_id ? String(e.message_id) : null,
+          recipients: e.recipients ? String(e.recipients) : null,
+          direction: String(e.direction || "inbound"),
+          folder: e.folder ? String(e.folder) : null,
+          has_attachments: Boolean(e.has_attachments),
+          delivery_status: e.delivery_status ? String(e.delivery_status) : null,
+          delivery_detail: e.delivery_detail ? String(e.delivery_detail) : null,
+          delivery_updated_at: toDate(e.delivery_updated_at),
+          provider_message_id: e.provider_message_id ? String(e.provider_message_id) : null,
+          transport: e.transport ? String(e.transport) : null
+        }).onConflictDoNothing();
+        restored.emails++;
+      }
+    }
+    if (syncStateBuf) {
+      const list = JSON.parse(syncStateBuf.toString("utf8"));
+      for (const s of list) {
+        await db.insert(sync_state).values({
+          account_id: String(s.account_id),
+          folder: String(s.folder),
+          uid_validity: Number(s.uid_validity || 0),
+          last_uid: Number(s.last_uid || 0),
+          updated_at: toDate(s.updated_at) ?? /* @__PURE__ */ new Date()
+        }).onConflictDoNothing();
+        restored.syncState++;
+      }
+    }
+    return {
+      success: true,
+      durationMs: Date.now() - started,
+      manifest,
+      restored,
+      nas: await getPublicNasStatus()
+    };
+  } finally {
+    await driver.close();
+  }
+}
+async function disconnectNas() {
+  const existing = await loadRawConfig();
+  if (existing) {
+    await db.update(nas_storage_config).set({
+      password_enc: null,
+      status: "disconnected",
+      auto_sync: false,
+      last_error: null,
+      updated_at: /* @__PURE__ */ new Date()
+    }).where(eq7(nas_storage_config.id, CONFIG_ID));
+  }
+  return { success: true, nas: await getPublicNasStatus() };
+}
+async function syncToNasIfEnabled() {
+  try {
+    const row = await loadRawConfig();
+    if (!row || row.status !== "connected" || !row.auto_sync) return;
+    if (process.env.VERCEL && (row.protocol === "local_mount" || isPrivateHost(row.host))) return;
+    const res = await syncDataToNas();
+    console.log(`[nas] auto-synced ${res.manifest.counts.emails} email(s) to ${row.host || row.base_path} in ${res.durationMs}ms`);
+  } catch (err) {
+    console.warn("[nas] background auto-sync failed:", err.message);
+  }
+}
+var CONFIG_ID, ARCHIVE_FORMAT, syncInFlight;
+var init_nas_storage = __esm({
+  "src/lib/nas-storage.ts"() {
+    init_db();
+    init_schema();
+    init_secrets();
+    CONFIG_ID = "default";
+    ARCHIVE_FORMAT = "aethermail-nas-archive:v1";
+    syncInFlight = null;
+  }
+});
+
 // src/lib/sync-runner.ts
-import { eq as eq7, inArray as inArray3, sql as sql2 } from "drizzle-orm";
+import { eq as eq8, inArray as inArray3, sql as sql2 } from "drizzle-orm";
 function envPasswords() {
   const map = /* @__PURE__ */ new Map();
   const add = (user, pass) => {
@@ -1360,7 +2066,7 @@ async function acquireLease(accountId, force) {
        AND (${force} OR last_synced_at IS NULL OR last_synced_at < now() - (${MIN_INTERVAL_MS} * interval '1 millisecond'))
      RETURNING id`);
   if (res.rows.length > 0) return "ok";
-  const [row] = await db.select({ lease: accounts.sync_lease_until }).from(accounts).where(eq7(accounts.id, accountId));
+  const [row] = await db.select({ lease: accounts.sync_lease_until }).from(accounts).where(eq8(accounts.id, accountId));
   return row?.lease && row.lease > /* @__PURE__ */ new Date() ? "busy" : "fresh";
 }
 async function syncOneAccount(acc, opts = {}) {
@@ -1368,12 +2074,12 @@ async function syncOneAccount(acc, opts = {}) {
   const password = passwordFor(acc, opts.env);
   if (!password && acc.provider === "resend") {
     if (acc.last_sync_error || acc.sync_status !== "synced") {
-      await db.update(accounts).set({ sync_status: "synced", last_sync_error: null }).where(eq7(accounts.id, acc.id));
+      await db.update(accounts).set({ sync_status: "synced", last_sync_error: null }).where(eq8(accounts.id, acc.id));
     }
     return { ...base2, status: "skipped", imported: 0 };
   }
   if (!password) {
-    await db.update(accounts).set({ sync_status: "error", last_sync_error: "No mailbox password saved. Reconnect this mailbox to resume syncing." }).where(eq7(accounts.id, acc.id));
+    await db.update(accounts).set({ sync_status: "error", last_sync_error: "No mailbox password saved. Reconnect this mailbox to resume syncing." }).where(eq8(accounts.id, acc.id));
     return { ...base2, status: "no-credentials", imported: 0, error: "No mailbox password saved" };
   }
   const lease = await acquireLease(acc.id, Boolean(opts.force));
@@ -1392,7 +2098,7 @@ async function syncOneAccount(acc, opts = {}) {
     last_sync_error: result.success ? null : result.error ?? "Unknown sync error",
     last_synced_at: result.success ? /* @__PURE__ */ new Date() : acc.last_synced_at,
     sync_lease_until: null
-  }).where(eq7(accounts.id, acc.id));
+  }).where(eq8(accounts.id, acc.id));
   if (result.newIds?.length) {
     await refineWithAi(result.newIds, opts.deadline);
   }
@@ -1450,7 +2156,7 @@ async function refineWithAi(ids, deadline) {
       const text2 = row.full.replace(/<style[\s\S]*?<\/style>|<[^>]+>/gi, " ").replace(/\s+/g, " ").slice(0, 6e3);
       const ai = await classifyWithAi({ subject: row.subject, sender: row.sender, body: text2 || row.body });
       if (!ai) return;
-      await db.update(emails).set({ category: ai.category, ai_summary: ai.summary, requires_alert: ai.requires_alert }).where(eq7(emails.id, row.id));
+      await db.update(emails).set({ category: ai.category, ai_summary: ai.summary, requires_alert: ai.requires_alert }).where(eq8(emails.id, row.id));
     } catch (err) {
       console.warn("[sync] AI refinement skipped:", err.message);
     }
@@ -1474,7 +2180,11 @@ function startBackgroundSync() {
   const tick = async () => {
     try {
       const res = await syncAllAccounts({ budgetMs: Math.max(2e4, intervalMs - 5e3) });
-      if (res.imported > 0) console.log(`[sync] imported ${res.imported} message(s) in ${res.durationMs}ms`);
+      if (res.imported > 0) {
+        console.log(`[sync] imported ${res.imported} message(s) in ${res.durationMs}ms`);
+        const { syncToNasIfEnabled: syncToNasIfEnabled2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+        void syncToNasIfEnabled2();
+      }
       await refreshWatchers();
     } catch (err) {
       console.warn("[sync] background sync failed:", err.message);
@@ -1510,10 +2220,14 @@ function watchInbox(acc, password) {
   const trigger = () => {
     if (debounce) clearTimeout(debounce);
     debounce = setTimeout(async () => {
-      const [fresh] = await db.select().from(accounts).where(eq7(accounts.id, acc.id));
+      const [fresh] = await db.select().from(accounts).where(eq8(accounts.id, acc.id));
       if (fresh) {
         const r = await syncOneAccount(fresh, { force: true }).catch(() => null);
-        if (r?.imported) console.log(`[idle] ${acc.email_address}: +${r.imported}`);
+        if (r?.imported) {
+          console.log(`[idle] ${acc.email_address}: +${r.imported}`);
+          const { syncToNasIfEnabled: syncToNasIfEnabled2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+          void syncToNasIfEnabled2();
+        }
       }
     }, 1500);
   };
@@ -1572,13 +2286,13 @@ var mailbox_service_exports = {};
 __export(mailbox_service_exports, {
   connectMailbox: () => connectMailbox
 });
-import { eq as eq8 } from "drizzle-orm";
+import { eq as eq9 } from "drizzle-orm";
 async function connectMailbox(input) {
   const email = input.email_address.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("Enter a valid email address.");
   const password = input.password.replace(/\s+/g, "");
   if (!password) throw new Error("A mailbox password (app password) is required.");
-  const [existing] = await db.select().from(accounts).where(eq8(accounts.email_address, email)).limit(1);
+  const [existing] = await db.select().from(accounts).where(eq9(accounts.email_address, email)).limit(1);
   const prevCfg = existing ? readMailboxConfig(existing.oauth_tokens) : {};
   const cfg = {
     ...input.imap_host?.trim() ? { imap_host: input.imap_host.trim(), imap_port: Number(input.imap_port) || 993 } : {
@@ -1602,7 +2316,7 @@ async function connectMailbox(input) {
       display_name: input.display_name?.trim() || existing.display_name,
       sync_status: "synced",
       last_sync_error: null
-    }).where(eq8(accounts.id, existing.id)).returning();
+    }).where(eq9(accounts.id, existing.id)).returning();
   } else {
     [account] = await db.insert(accounts).values({
       id: `acc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1633,7 +2347,7 @@ __export(resend_inbound_exports, {
   verifySvixSignature: () => verifySvixSignature
 });
 import crypto8 from "node:crypto";
-import { eq as eq10 } from "drizzle-orm";
+import { eq as eq11 } from "drizzle-orm";
 function verifySvixSignature(rawBody, headers, secret) {
   const id = String(headers["svix-id"] ?? "");
   const ts = String(headers["svix-timestamp"] ?? "");
@@ -1683,10 +2397,10 @@ async function ingestResendEvent(event) {
   let stored = 0;
   const targets = recipients.filter((r) => !domain || r.endsWith(`@${domain}`));
   for (const rcpt of targets.length ? targets : recipients.slice(0, 1)) {
-    let [acc] = await db.select().from(accounts).where(eq10(accounts.email_address, rcpt)).limit(1);
+    let [acc] = await db.select().from(accounts).where(eq11(accounts.email_address, rcpt)).limit(1);
     if (!acc) {
       [acc] = await db.insert(accounts).values({ id: `acc_rs_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, provider: "resend", email_address: rcpt, sync_status: "synced" }).onConflictDoNothing().returning();
-      if (!acc) [acc] = await db.select().from(accounts).where(eq10(accounts.email_address, rcpt)).limit(1);
+      if (!acc) [acc] = await db.select().from(accounts).where(eq11(accounts.email_address, rcpt)).limit(1);
     }
     const sender = msg.from || "unknown sender";
     const subject = msg.subject?.trim() || "(No Subject)";
@@ -1739,8 +2453,8 @@ var init_resend_inbound = __esm({
 // server.ts
 init_db();
 import express from "express";
-import path from "path";
-import { and as and5, desc as desc5, eq as eq11, ilike as ilike3, lt as lt2, or as or5, sql as sql4 } from "drizzle-orm";
+import path2 from "path";
+import { and as and5, desc as desc6, eq as eq12, ilike as ilike3, lt as lt2, or as or5, sql as sql4 } from "drizzle-orm";
 
 // src/db/ensure-schema.ts
 init_db();
@@ -1840,8 +2554,26 @@ CREATE TABLE IF NOT EXISTS mailboxes (
   is_active boolean DEFAULT true NOT NULL,
   created_at timestamp DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS nas_storage_config (
+  id text PRIMARY KEY NOT NULL,
+  protocol text DEFAULT 'sftp' NOT NULL,
+  host text DEFAULT '' NOT NULL,
+  port integer DEFAULT 22 NOT NULL,
+  username text DEFAULT '' NOT NULL,
+  password_enc text,
+  base_path text DEFAULT '/share/Public/aethermail-data' NOT NULL,
+  auto_sync boolean DEFAULT true NOT NULL,
+  status text DEFAULT 'disconnected' NOT NULL,
+  last_connected_at timestamp,
+  last_synced_at timestamp,
+  last_sync_count integer DEFAULT 0 NOT NULL,
+  last_sync_bytes bigint DEFAULT 0 NOT NULL,
+  last_error text,
+  updated_at timestamp DEFAULT now()
+);
 `;
-var SCHEMA_VERSION = "aethermail-schema:2026-10-14";
+var SCHEMA_VERSION = "aethermail-schema:2026-12-03";
 async function migrateIfNeeded() {
   const { rows } = await pool.query(
     `SELECT obj_description(to_regclass('public.emails'), 'pg_class') AS v`
@@ -2541,7 +3273,7 @@ init_db();
 init_schema();
 import { Router } from "express";
 import crypto7 from "node:crypto";
-import { eq as eq9, and as and4, desc as desc4, gte as gte2, sql as sql3, or as or4, ilike as ilike2 } from "drizzle-orm";
+import { eq as eq10, and as and4, desc as desc5, gte as gte2, sql as sql3, or as or4, ilike as ilike2 } from "drizzle-orm";
 
 // src/lib/api-auth.ts
 init_db();
@@ -3141,22 +3873,22 @@ v1Router.get("/emails", requireApiKey("read"), async (req, res) => {
     const { category, requires_alert, is_read, since, limit, accountId, q, search, folder, direction } = req.query;
     const conditions = [];
     if (accountId && typeof accountId === "string" && accountId !== "all") {
-      conditions.push(eq9(emails.account_id, accountId));
+      conditions.push(eq10(emails.account_id, accountId));
     }
     if (category && typeof category === "string" && category !== "all") {
-      conditions.push(eq9(emails.category, category));
+      conditions.push(eq10(emails.category, category));
     }
     if (folder && typeof folder === "string") {
-      conditions.push(eq9(emails.folder, folder));
+      conditions.push(eq10(emails.folder, folder));
     }
     if (direction && (direction === "inbound" || direction === "outbound")) {
-      conditions.push(eq9(emails.direction, direction));
+      conditions.push(eq10(emails.direction, direction));
     }
     if (requires_alert !== void 0) {
-      conditions.push(eq9(emails.requires_alert, requires_alert === "true" || requires_alert === "1"));
+      conditions.push(eq10(emails.requires_alert, requires_alert === "true" || requires_alert === "1"));
     }
     if (is_read !== void 0) {
-      conditions.push(eq9(emails.is_read, is_read === "true" || is_read === "1"));
+      conditions.push(eq10(emails.is_read, is_read === "true" || is_read === "1"));
     }
     if (since && typeof since === "string") {
       const sinceDate = new Date(isNaN(Number(since)) ? since : Number(since));
@@ -3192,7 +3924,7 @@ v1Router.get("/emails", requireApiKey("read"), async (req, res) => {
       is_read: emails.is_read,
       received_at: emails.received_at,
       account_email: accounts.email_address
-    }).from(emails).leftJoin(accounts, eq9(emails.account_id, accounts.id)).orderBy(desc4(emails.received_at)).limit(maxLimit);
+    }).from(emails).leftJoin(accounts, eq10(emails.account_id, accounts.id)).orderBy(desc5(emails.received_at)).limit(maxLimit);
     const results = conditions.length > 0 ? await query.where(and4(...conditions)) : await query;
     return res.json({
       success: true,
@@ -3248,7 +3980,7 @@ v1Router.get("/emails/:id(*)", requireApiKey("read"), async (req, res) => {
       is_read: emails.is_read,
       received_at: emails.received_at,
       account_email: accounts.email_address
-    }).from(emails).leftJoin(accounts, eq9(emails.account_id, accounts.id)).where(eq9(emails.id, id)).limit(1);
+    }).from(emails).leftJoin(accounts, eq10(emails.account_id, accounts.id)).where(eq10(emails.id, id)).limit(1);
     if (results.length === 0) {
       return res.status(404).json({ success: false, error: `Email ${id} not found.` });
     }
@@ -3345,7 +4077,7 @@ v1Router.patch("/emails/:id(*)", requireApiKey("write"), async (req, res) => {
         error: "No valid update fields provided (is_read, category, requires_alert, ai_summary, folder)."
       });
     }
-    const updated = await db.update(emails).set(updates).where(eq9(emails.id, id)).returning();
+    const updated = await db.update(emails).set(updates).where(eq10(emails.id, id)).returning();
     if (updated.length === 0) {
       return res.status(404).json({ success: false, error: `Email ${id} not found.` });
     }
@@ -3387,7 +4119,7 @@ v1Router.get("/keys", requireSessionOrApiKey("admin"), async (_req, res) => {
       scopes: api_keys.scopes,
       last_used_at: api_keys.last_used_at,
       created_at: api_keys.created_at
-    }).from(api_keys).orderBy(desc4(api_keys.created_at));
+    }).from(api_keys).orderBy(desc5(api_keys.created_at));
     return res.json({
       success: true,
       keys: keys.map((k) => ({
@@ -3446,7 +4178,7 @@ v1Router.post("/keys", requireSessionOrApiKey("admin"), async (req, res) => {
 v1Router.delete("/keys/:id", requireSessionOrApiKey("admin"), async (req, res) => {
   try {
     const { id } = req.params;
-    const deleted = await db.delete(api_keys).where(eq9(api_keys.id, id)).returning();
+    const deleted = await db.delete(api_keys).where(eq10(api_keys.id, id)).returning();
     if (deleted.length === 0) {
       return res.status(404).json({ success: false, error: "Key not found" });
     }
@@ -3516,7 +4248,7 @@ v1Router.post("/admin/domains", requireSessionOrApiKey("admin"), async (req, res
       });
     }
     const normalizedDomain = domain_name.trim().toLowerCase();
-    const existing = await db.select().from(domains).where(eq9(domains.domain_name, normalizedDomain)).limit(1);
+    const existing = await db.select().from(domains).where(eq10(domains.domain_name, normalizedDomain)).limit(1);
     if (existing.length > 0) {
       const existingDomain = existing[0];
       const dnsConfig2 = buildDomainDnsRecords(existingDomain.domain_name, existingDomain.dkim_public_key);
@@ -3569,7 +4301,7 @@ v1Router.post("/admin/domains", requireSessionOrApiKey("admin"), async (req, res
 });
 v1Router.get("/admin/domains", requireSessionOrApiKey("admin"), async (_req, res) => {
   try {
-    const allDomains = await db.select().from(domains).orderBy(desc4(domains.created_at));
+    const allDomains = await db.select().from(domains).orderBy(desc5(domains.created_at));
     const enriched = allDomains.map((d) => {
       const dnsConfig = buildDomainDnsRecords(d.domain_name, d.dkim_public_key);
       return {
@@ -3606,7 +4338,7 @@ v1Router.post("/admin/mailboxes", requireSessionOrApiKey("admin"), async (req, r
     const domainPart = email.split("@")[1];
     let targetDomainId = domain_id;
     if (!targetDomainId) {
-      const matched = await db.select().from(domains).where(eq9(domains.domain_name, domainPart)).limit(1);
+      const matched = await db.select().from(domains).where(eq10(domains.domain_name, domainPart)).limit(1);
       if (matched.length === 0) {
         return res.status(404).json({
           success: false,
@@ -3615,7 +4347,7 @@ v1Router.post("/admin/mailboxes", requireSessionOrApiKey("admin"), async (req, r
       }
       targetDomainId = matched[0].id;
     }
-    const existingMbx = await db.select().from(mailboxes).where(eq9(mailboxes.email_address, email)).limit(1);
+    const existingMbx = await db.select().from(mailboxes).where(eq10(mailboxes.email_address, email)).limit(1);
     if (existingMbx.length > 0) {
       return res.status(409).json({
         success: false,
@@ -3675,8 +4407,8 @@ v1Router.get("/admin/mailboxes", requireSessionOrApiKey("admin"), async (req, re
       email_address: mailboxes.email_address,
       is_active: mailboxes.is_active,
       created_at: mailboxes.created_at
-    }).from(mailboxes).leftJoin(domains, eq9(mailboxes.domain_id, domains.id)).orderBy(desc4(mailboxes.created_at));
-    const rows = domainId ? await query.where(eq9(mailboxes.domain_id, domainId)) : await query;
+    }).from(mailboxes).leftJoin(domains, eq10(mailboxes.domain_id, domains.id)).orderBy(desc5(mailboxes.created_at));
+    const rows = domainId ? await query.where(eq10(mailboxes.domain_id, domainId)) : await query;
     return res.json({
       success: true,
       count: rows.length,
@@ -3737,7 +4469,7 @@ v1Router.post("/agent/jarvis/test", requireSessionOrApiKey("admin"), async (_req
     if (!status.configured) {
       return res.status(400).json({ success: false, error: "Jarvis is not configured. Add or generate an API key first." });
     }
-    const unread = await db.select({ count: sql3`count(*)` }).from(emails).where(eq9(emails.is_read, false));
+    const unread = await db.select({ count: sql3`count(*)` }).from(emails).where(eq10(emails.is_read, false));
     const total = await db.select({ count: sql3`count(*)` }).from(emails);
     const totalAccounts = await db.select({ count: sql3`count(*)` }).from(accounts);
     return res.json({
@@ -3787,7 +4519,7 @@ v1Router.get("/agent/triage", requireAgentScope("read_all"), async (req, res) =>
     const since = req.query.since;
     const conditions = [];
     if (unreadOnly) {
-      conditions.push(eq9(emails.is_read, false));
+      conditions.push(eq10(emails.is_read, false));
     }
     if (since) {
       const sinceDate = new Date(isNaN(Number(since)) ? since : Number(since));
@@ -3816,7 +4548,7 @@ v1Router.get("/agent/triage", requireAgentScope("read_all"), async (req, res) =>
       recipients: emails.recipients,
       direction: emails.direction,
       folder: emails.folder
-    }).from(emails).leftJoin(accounts, eq9(emails.account_id, accounts.id)).orderBy(desc4(emails.received_at)).limit(limit);
+    }).from(emails).leftJoin(accounts, eq10(emails.account_id, accounts.id)).orderBy(desc5(emails.received_at)).limit(limit);
     const rows = conditions.length > 0 ? await query.where(and4(...conditions)) : await query;
     return res.json({
       success: true,
@@ -3858,7 +4590,7 @@ v1Router.patch("/agent/triage", requireAgentScope("read_all"), async (req, res) 
         error: "No valid triage fields provided (category, ai_summary, requires_alert, is_read, folder)."
       });
     }
-    const updated = await db.update(emails).set(updates).where(eq9(emails.id, email_id)).returning();
+    const updated = await db.update(emails).set(updates).where(eq10(emails.id, email_id)).returning();
     if (updated.length === 0) {
       return res.status(404).json({ success: false, error: `Email "${email_id}" not found.` });
     }
@@ -4056,7 +4788,7 @@ async function createApp() {
       }).then((r) => r.text()).catch(() => "ERROR");
       if (check.trim() !== "VALID") return res.status(400).send("ITN not confirmed by PayFast");
       const notifyAddr = process.env.PAYFAST_NOTIFY_EMAIL?.trim().toLowerCase();
-      const [target] = notifyAddr ? await db.select().from(accounts).where(eq11(accounts.email_address, notifyAddr)).limit(1) : await db.select().from(accounts).orderBy(accounts.created_at).limit(1);
+      const [target] = notifyAddr ? await db.select().from(accounts).where(eq12(accounts.email_address, notifyAddr)).limit(1) : await db.select().from(accounts).orderBy(accounts.created_at).limit(1);
       if (!target) return res.status(200).send("OK (no account to file under)");
       const status = payload.payment_status || "NOTIFICATION";
       const amount = payload.amount_gross ? `R${payload.amount_gross}` : "";
@@ -4090,7 +4822,7 @@ async function createApp() {
       if (!account_id || !subject || !sender || !full_body) {
         return res.status(400).json({ error: "account_id, subject, sender and full_body are required." });
       }
-      const [acc] = await db.select().from(accounts).where(eq11(accounts.id, account_id)).limit(1);
+      const [acc] = await db.select().from(accounts).where(eq12(accounts.id, account_id)).limit(1);
       if (!acc) return res.status(404).json({ error: `Unknown account_id "${account_id}".` });
       const ai = await processEmailWithGemini({ subject, sender, body: full_body });
       const emailId = id || `msg_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -4131,8 +4863,8 @@ async function createApp() {
         unread: sql4`count(*) filter (where ${emails.is_read} = false)::int`,
         total: sql4`count(*)::int`
       }).from(emails).groupBy(emails.category);
-      const [alerts] = await db.select({ n: sql4`count(*)::int` }).from(emails).where(and5(eq11(emails.requires_alert, true), eq11(emails.is_read, false)));
-      const [newest] = await db.select({ id: emails.id, at: emails.received_at }).from(emails).orderBy(desc5(emails.received_at)).limit(1);
+      const [alerts] = await db.select({ n: sql4`count(*)::int` }).from(emails).where(and5(eq12(emails.requires_alert, true), eq12(emails.is_read, false)));
+      const [newest] = await db.select({ id: emails.id, at: emails.received_at }).from(emails).orderBy(desc6(emails.received_at)).limit(1);
       res.json({
         success: true,
         serverTime: (/* @__PURE__ */ new Date()).toISOString(),
@@ -4207,7 +4939,7 @@ async function createApp() {
     "/api/accounts/:id",
     asyncRoute(async (req, res) => {
       const { display_name } = req.body ?? {};
-      const [updated] = await db.update(accounts).set({ display_name: typeof display_name === "string" ? display_name.trim() || null : void 0 }).where(eq11(accounts.id, req.params.id)).returning();
+      const [updated] = await db.update(accounts).set({ display_name: typeof display_name === "string" ? display_name.trim() || null : void 0 }).where(eq12(accounts.id, req.params.id)).returning();
       if (!updated) return res.status(404).json({ success: false, error: "Account not found" });
       res.json({ success: true, account: publicAccount(updated) });
     })
@@ -4215,14 +4947,14 @@ async function createApp() {
   app.delete(
     "/api/accounts/:id",
     asyncRoute(async (req, res) => {
-      const deleted = await db.delete(accounts).where(eq11(accounts.id, req.params.id)).returning({ id: accounts.id });
+      const deleted = await db.delete(accounts).where(eq12(accounts.id, req.params.id)).returning({ id: accounts.id });
       res.json({ success: deleted.length > 0 });
     })
   );
   app.post(
     "/api/accounts/:id/resync",
     asyncRoute(async (req, res) => {
-      const [acc] = await db.select().from(accounts).where(eq11(accounts.id, req.params.id)).limit(1);
+      const [acc] = await db.select().from(accounts).where(eq12(accounts.id, req.params.id)).limit(1);
       if (!acc) return res.status(404).json({ success: false, error: "Account not found" });
       await resetSyncState(acc.id);
       res.json(await syncOneAccount(acc, { force: true, deadline: Date.now() + 5e4 }));
@@ -4262,13 +4994,13 @@ async function createApp() {
       const { accountId, category, alertOnly, search, unread, direction, before } = req.query;
       const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
       const conds = [];
-      if (accountId && accountId !== "all") conds.push(eq11(emails.account_id, accountId));
-      if (category === "sent") conds.push(eq11(emails.direction, "outbound"));
-      else if (category && category !== "all") conds.push(eq11(emails.category, category));
+      if (accountId && accountId !== "all") conds.push(eq12(emails.account_id, accountId));
+      if (category === "sent") conds.push(eq12(emails.direction, "outbound"));
+      else if (category && category !== "all") conds.push(eq12(emails.category, category));
       else if (!search) conds.push(sql4`${emails.category} <> 'spam'`);
-      if (alertOnly === "true") conds.push(eq11(emails.requires_alert, true));
-      if (unread === "true") conds.push(eq11(emails.is_read, false));
-      if (direction === "inbound" || direction === "outbound") conds.push(eq11(emails.direction, direction));
+      if (alertOnly === "true") conds.push(eq12(emails.requires_alert, true));
+      if (unread === "true") conds.push(eq12(emails.is_read, false));
+      if (direction === "inbound" || direction === "outbound") conds.push(eq12(emails.direction, direction));
       if (before) {
         const d = new Date(before);
         if (!isNaN(d.getTime())) conds.push(lt2(emails.received_at, d));
@@ -4285,7 +5017,7 @@ async function createApp() {
           )
         );
       }
-      const rows = await db.select(listColumns).from(emails).leftJoin(accounts, eq11(emails.account_id, accounts.id)).where(conds.length ? and5(...conds) : void 0).orderBy(desc5(emails.received_at)).limit(limit);
+      const rows = await db.select(listColumns).from(emails).leftJoin(accounts, eq12(emails.account_id, accounts.id)).where(conds.length ? and5(...conds) : void 0).orderBy(desc6(emails.received_at)).limit(limit);
       res.json(rows);
     })
   );
@@ -4308,7 +5040,7 @@ async function createApp() {
   app.patch(
     "/api/emails/:id/read",
     asyncRoute(async (req, res) => {
-      const [updated] = await db.update(emails).set({ is_read: Boolean(req.body?.is_read) }).where(eq11(emails.id, req.params.id)).returning({ id: emails.id, is_read: emails.is_read });
+      const [updated] = await db.update(emails).set({ is_read: Boolean(req.body?.is_read) }).where(eq12(emails.id, req.params.id)).returning({ id: emails.id, is_read: emails.is_read });
       if (!updated) return res.status(404).json({ error: "Email not found" });
       res.json(updated);
     })
@@ -4316,7 +5048,7 @@ async function createApp() {
   app.get(
     "/api/emails/:id(*)",
     asyncRoute(async (req, res) => {
-      const [row] = await db.select({ ...listColumns, full_body: emails.full_body, message_id: emails.message_id }).from(emails).leftJoin(accounts, eq11(emails.account_id, accounts.id)).where(eq11(emails.id, req.params.id)).limit(1);
+      const [row] = await db.select({ ...listColumns, full_body: emails.full_body, message_id: emails.message_id }).from(emails).leftJoin(accounts, eq12(emails.account_id, accounts.id)).where(eq12(emails.id, req.params.id)).limit(1);
       if (!row) return res.status(404).json({ error: "Email not found" });
       res.json(row);
     })
@@ -4324,7 +5056,7 @@ async function createApp() {
   app.get(
     "/api/threads/:threadId",
     asyncRoute(async (req, res) => {
-      const rows = await db.select({ ...listColumns, full_body: emails.full_body }).from(emails).leftJoin(accounts, eq11(emails.account_id, accounts.id)).where(eq11(emails.thread_id, req.params.threadId)).orderBy(emails.received_at).limit(50);
+      const rows = await db.select({ ...listColumns, full_body: emails.full_body }).from(emails).leftJoin(accounts, eq12(emails.account_id, accounts.id)).where(eq12(emails.thread_id, req.params.threadId)).orderBy(emails.received_at).limit(50);
       res.json(rows);
     })
   );
@@ -4337,7 +5069,7 @@ async function createApp() {
       if (typeof category === "string" && valid.includes(category)) set.category = category;
       if (typeof requires_alert === "boolean") set.requires_alert = requires_alert;
       if (!Object.keys(set).length) return res.status(400).json({ error: "Nothing to update" });
-      const [updated] = await db.update(emails).set(set).where(eq11(emails.id, req.params.id)).returning({ id: emails.id });
+      const [updated] = await db.update(emails).set(set).where(eq12(emails.id, req.params.id)).returning({ id: emails.id });
       if (!updated) return res.status(404).json({ error: "Email not found" });
       res.json({ success: true, ...set });
     })
@@ -4345,7 +5077,7 @@ async function createApp() {
   app.delete(
     "/api/emails/:id(*)",
     asyncRoute(async (req, res) => {
-      await db.delete(emails).where(eq11(emails.id, req.params.id));
+      await db.delete(emails).where(eq12(emails.id, req.params.id));
       res.json({ success: true });
     })
   );
@@ -4361,7 +5093,7 @@ async function createApp() {
     "/api/emails/mark-all-read",
     asyncRoute(async (req, res) => {
       const accountId = typeof req.body?.accountId === "string" && req.body.accountId !== "all" ? req.body.accountId : null;
-      const done = await db.update(emails).set({ is_read: true }).where(and5(eq11(emails.is_read, false), accountId ? eq11(emails.account_id, accountId) : void 0)).returning({ id: emails.id });
+      const done = await db.update(emails).set({ is_read: true }).where(and5(eq12(emails.is_read, false), accountId ? eq12(emails.account_id, accountId) : void 0)).returning({ id: emails.id });
       res.json({ success: true, updated: done.length });
     })
   );
@@ -4395,7 +5127,7 @@ async function createApp() {
     asyncRoute(async (req, res) => {
       const { emailId, tone, instructions } = req.body ?? {};
       if (!emailId) return res.status(400).json({ error: "emailId is required" });
-      const [email] = await db.select().from(emails).where(eq11(emails.id, emailId)).limit(1);
+      const [email] = await db.select().from(emails).where(eq12(emails.id, emailId)).limit(1);
       if (!email) return res.status(404).json({ error: "Email not found" });
       const draftReply = await generateSmartReplyWithGemini({
         subject: email.subject,
@@ -4421,6 +5153,74 @@ async function createApp() {
       portalUrl: "https://www.payfast.co.za/user/login"
     });
   });
+  app.get(
+    "/api/nas/status",
+    asyncRoute(async (_req, res) => {
+      const { getPublicNasStatus: getPublicNasStatus2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      res.json({ success: true, nas: await getPublicNasStatus2() });
+    })
+  );
+  app.post(
+    "/api/nas/login",
+    asyncRoute(async (req, res) => {
+      const { loginAndSaveNasConfig: loginAndSaveNasConfig2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      const { protocol, host, port, username, password, basePath, autoSync } = req.body ?? {};
+      try {
+        const result = await loginAndSaveNasConfig2({
+          protocol,
+          host,
+          port: port !== void 0 && port !== "" ? Number(port) : void 0,
+          username,
+          password,
+          basePath,
+          autoSync
+        });
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : "NAS login failed" });
+      }
+    })
+  );
+  app.post(
+    "/api/nas/test",
+    asyncRoute(async (_req, res) => {
+      const { testSavedNasConnection: testSavedNasConnection2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      try {
+        res.json(await testSavedNasConnection2());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : "NAS connection test failed" });
+      }
+    })
+  );
+  app.post(
+    "/api/nas/sync",
+    asyncRoute(async (_req, res) => {
+      const { syncDataToNas: syncDataToNas2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      try {
+        res.json(await syncDataToNas2());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : "NAS data sync failed" });
+      }
+    })
+  );
+  app.post(
+    "/api/nas/restore",
+    asyncRoute(async (_req, res) => {
+      const { restoreDataFromNas: restoreDataFromNas2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      try {
+        res.json(await restoreDataFromNas2());
+      } catch (err) {
+        res.status(400).json({ success: false, error: err instanceof Error ? err.message : "NAS restore failed" });
+      }
+    })
+  );
+  app.post(
+    "/api/nas/logout",
+    asyncRoute(async (_req, res) => {
+      const { disconnectNas: disconnectNas2 } = await Promise.resolve().then(() => (init_nas_storage(), nas_storage_exports));
+      res.json(await disconnectNas2());
+    })
+  );
   app.use("/api", (err, _req, res, _next) => {
     console.error("API error:", err);
     if (res.headersSent) return;
@@ -4435,10 +5235,10 @@ async function createApp() {
       });
       app.use(vite.middlewares);
     } else {
-      const distPath = path.join(process.cwd(), "dist");
+      const distPath = path2.join(process.cwd(), "dist");
       app.use(express.static(distPath, { index: false, maxAge: "1h" }));
       app.get("*", (_req, res) => {
-        res.sendFile(path.join(distPath, "index.html"));
+        res.sendFile(path2.join(distPath, "index.html"));
       });
     }
   }

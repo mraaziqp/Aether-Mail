@@ -1,4 +1,4 @@
-import { pgTable, text, boolean, timestamp, jsonb, bigint, index, uniqueIndex, primaryKey } from 'drizzle-orm/pg-core';
+import { pgTable, text, boolean, timestamp, jsonb, bigint, integer, index, uniqueIndex, primaryKey } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 
 export const accounts = pgTable('accounts', {
@@ -129,6 +129,29 @@ export const agent_keys = pgTable('agent_keys', {
   created_at: timestamp('created_at').defaultNow(),
 });
 
+/**
+ * Operator-configured NAS data storage target (data-only archive/sync; the
+ * AetherMail application itself never runs on the NAS). Passwords are sealed
+ * with AES-256-GCM under APP_SECRET via src/lib/secrets.ts.
+ */
+export const nas_storage_config = pgTable('nas_storage_config', {
+  id: text('id').primaryKey(),
+  protocol: text('protocol').notNull().default('sftp'), // 'sftp' | 'webdav' | 'local_mount'
+  host: text('host').notNull().default(''),
+  port: integer('port').notNull().default(22),
+  username: text('username').notNull().default(''),
+  password_enc: text('password_enc'),
+  base_path: text('base_path').notNull().default('/share/Public/aethermail-data'),
+  auto_sync: boolean('auto_sync').notNull().default(true),
+  status: text('status').notNull().default('disconnected'), // 'connected' | 'disconnected' | 'error'
+  last_connected_at: timestamp('last_connected_at'),
+  last_synced_at: timestamp('last_synced_at'),
+  last_sync_count: integer('last_sync_count').notNull().default(0),
+  last_sync_bytes: bigint('last_sync_bytes', { mode: 'number' }).notNull().default(0),
+  last_error: text('last_error'),
+  updated_at: timestamp('updated_at').defaultNow(),
+});
+
 export const domainsRelations = relations(domains, ({ many }) => ({
   mailboxes: many(mailboxes),
 }));
@@ -155,5 +178,6 @@ export type AgentKey = typeof agent_keys.$inferSelect;
 export type NewAgentKey = typeof agent_keys.$inferInsert;
 
 export type SyncState = typeof sync_state.$inferSelect;
+export type NasStorageConfig = typeof nas_storage_config.$inferSelect;
 
 export type EmailCategory = 'urgent' | 'personal' | 'newsletter' | 'automated' | 'work' | 'financial' | 'spam';

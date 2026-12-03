@@ -10,7 +10,7 @@ import { SyncHealthModal } from './components/SyncHealthModal.tsx';
 import { DeveloperConsole } from './components/DeveloperConsole.tsx';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { ThemeManagerModal, type ThemeId } from './components/ThemeManagerModal.tsx';
-import { SettingsModal } from './components/SettingsModal.tsx';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal.tsx';
 import { api, onUnauthorized } from './client/api.ts';
 import { CATEGORY_META, parseSender } from './components/ui.tsx';
 import type { EmailItem, EmailCategory, ParsedSearchIntent, SessionUser, StatusPayload } from './types.ts';
@@ -68,6 +68,8 @@ export default function App() {
   const [connectEmail, setConnectEmail] = useState('');
   const [healthOpen, setHealthOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('jarvis');
+  const [nasConnected, setNasConnected] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [mobileDetail, setMobileDetail] = useState(false);
@@ -94,6 +96,16 @@ export default function App() {
       .finally(() => setAuthChecked(true));
     return onUnauthorized(() => setUser(null));
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      setNasConnected(false);
+      return;
+    }
+    api<{ success: boolean; nas?: { status?: string } }>('/api/nas/status')
+      .then((res) => setNasConnected(res.nas?.status === 'connected'))
+      .catch(() => undefined);
+  }, [user]);
 
   useEffect(() => {
     document.body.setAttribute('data-theme', theme);
@@ -411,7 +423,7 @@ export default function App() {
     if (!user) return;
     const onKey = (ev: KeyboardEvent) => {
       const t = ev.target as HTMLElement;
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable || composeOpen || connectOpen || healthOpen) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName) || t.isContentEditable || composeOpen || connectOpen || healthOpen || settingsOpen) return;
       const idx = emails.findIndex((e) => e.id === selectedId);
       if (ev.key === 'j' || ev.key === 'ArrowDown') { const n = emails[Math.min(emails.length - 1, idx + 1)]; if (n) { ev.preventDefault(); void openEmail(n); } }
       else if (ev.key === 'k' || ev.key === 'ArrowUp') { const n = emails[Math.max(0, idx - 1)]; if (n) { ev.preventDefault(); void openEmail(n); } }
@@ -459,7 +471,7 @@ export default function App() {
     onCompose: () => { openCompose(); setMobileNav(false); },
     onConnect: () => { setConnectEmail(''); setConnectOpen(true); setMobileNav(false); },
     onOpenHealth: () => { setHealthOpen(true); setMobileNav(false); },
-    onOpenSettings: () => { setSettingsOpen(true); setMobileNav(false); },
+    onOpenSettings: () => { setSettingsTab('jarvis'); setSettingsOpen(true); setMobileNav(false); },
     onOpenDeveloper: () => { setView('developer'); setMobileNav(false); },
     onOpenTheme: () => setThemeOpen(true),
     onLogout: async () => { await api('/api/auth/logout', { method: 'POST' }).catch(() => undefined); setUser(null); },
@@ -487,7 +499,9 @@ export default function App() {
         onToggleNotifications={toggleNotifications}
         onOpenMobileNav={() => setMobileNav(true)}
         onOpenHealth={() => setHealthOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => { setSettingsTab('jarvis'); setSettingsOpen(true); }}
+        onOpenNas={() => { setSettingsTab('nas'); setSettingsOpen(true); }}
+        nasConnected={nasConnected}
       />
 
       <div className="flex-1 flex overflow-hidden">
@@ -594,7 +608,15 @@ export default function App() {
         onReconnect={(email) => { setConnectEmail(email); setHealthOpen(false); setConnectOpen(true); }}
       />
       <ThemeManagerModal isOpen={themeOpen} onClose={() => setThemeOpen(false)} currentTheme={theme} onSelectTheme={setTheme} />
-      <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} user={user} onMailboxesChanged={() => { void fetchStatus(); void fetchEmails(true); }} />
+      <SettingsModal
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        user={user}
+        initialTab={settingsTab}
+        nasConnected={nasConnected}
+        onNasStatusChange={setNasConnected}
+        onMailboxesChanged={() => { void fetchStatus(); void fetchEmails(true); }}
+      />
     </div>
   );
 }

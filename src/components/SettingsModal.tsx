@@ -18,14 +18,21 @@ import {
   Layers,
   Terminal,
   ExternalLink,
+  HardDrive,
 } from 'lucide-react';
 import type { SessionUser } from '../types.ts';
 import { api } from '../client/api.ts';
+import { NasStorageTab } from './NasStorageTab.tsx';
+
+export type SettingsTab = 'jarvis' | 'nas' | 'mail' | 'security';
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   user: SessionUser | null;
+  initialTab?: SettingsTab;
+  nasConnected?: boolean;
+  onNasStatusChange?: (connected: boolean) => void;
   onMailboxesChanged?: () => void;
 }
 
@@ -57,8 +64,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   user,
+  initialTab = 'jarvis',
+  nasConnected = false,
+  onNasStatusChange,
+  onMailboxesChanged,
 }) => {
-  const [activeTab, setActiveTab] = useState<'jarvis' | 'mail' | 'security'>('jarvis');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [jarvisStatus, setJarvisStatus] = useState<JarvisStatus | null>(null);
   const [loadingJarvis, setLoadingJarvis] = useState(false);
   const [inputKey, setInputKey] = useState('');
@@ -87,11 +98,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      setActiveTab(initialTab);
       void fetchJarvisStatus();
       setErrorMsg(null);
       setTestResult(null);
     }
-  }, [isOpen]);
+  }, [isOpen, initialTab]);
 
   if (!isOpen) return null;
 
@@ -205,10 +217,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-2 px-6 pt-3 border-b border-[#1b202e] bg-[#0c0e15]">
+        <div className="flex items-center gap-2 px-6 pt-3 border-b border-[#1b202e] bg-[#0c0e15] overflow-x-auto">
           <button
+            type="button"
             onClick={() => setActiveTab('jarvis')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 whitespace-nowrap ${
               activeTab === 'jarvis'
                 ? 'border-cyan-400 text-cyan-300 bg-[#141824]'
                 : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#11141e]'
@@ -221,8 +234,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </button>
           <button
+            type="button"
+            onClick={() => setActiveTab('nas')}
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 whitespace-nowrap ${
+              activeTab === 'nas'
+                ? 'border-cyan-400 text-cyan-300 bg-[#141824]'
+                : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#11141e]'
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5" />
+            NAS Storage
+            {nasConnected && (
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('mail')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 whitespace-nowrap ${
               activeTab === 'mail'
                 ? 'border-cyan-400 text-cyan-300 bg-[#141824]'
                 : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#11141e]'
@@ -232,8 +261,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             Business Mail Routing
           </button>
           <button
+            type="button"
             onClick={() => setActiveTab('security')}
-            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-t-xl transition border-b-2 whitespace-nowrap ${
               activeTab === 'security'
                 ? 'border-cyan-400 text-cyan-300 bg-[#141824]'
                 : 'border-transparent text-zinc-400 hover:text-zinc-200 hover:bg-[#11141e]'
@@ -519,6 +549,13 @@ AETHERMAIL_SENDER=${user?.primaryEmail || "you@your-domain"}`}
                 </div>
               </div>
             </div>
+          )}
+
+          {activeTab === 'nas' && (
+            <NasStorageTab
+              onStatusChange={onNasStatusChange}
+              onDataRestored={onMailboxesChanged}
+            />
           )}
 
           {activeTab === 'mail' && (
