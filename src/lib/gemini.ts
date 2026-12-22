@@ -32,6 +32,27 @@ const VALID_CATEGORIES = new Set([
   'urgent', 'personal', 'newsletter', 'automated', 'work', 'financial',
 ]);
 
+/**
+ * A model the local server does not have answers 404 in milliseconds — harmless once, but the sync asked
+ * every 5 minutes, all day (Jarvis's laptop audit, 2026-12-22: llama3.1:8b, not installed). Remember a
+ * missing model for 30 minutes and ask nothing in between; any other failure is not remembered.
+ */
+const MISSING_MODEL_QUIET_MS = 30 * 60_000;
+const missingModels = new Map<string, number>();
+
+export function localModelMissing(model: string, now = Date.now()): boolean {
+  const since = missingModels.get(model);
+  if (since === undefined) return false;
+  if (now - since < MISSING_MODEL_QUIET_MS) return true;
+  missingModels.delete(model);
+  return false;
+}
+
+export function noteLocalModelMissing(model: string, now = Date.now()): void {
+  if (!missingModels.has(model)) console.warn(`[local-llm] the local model server does not have ${model}; not asking again for 30 min`);
+  missingModels.set(model, now);
+}
+
 export async function callLocalLlm(
   messages: Array<{ role: string; content: string }>,
   options: { temperature?: number; maxTokens?: number; timeoutMs?: number } = {}
@@ -39,6 +60,7 @@ export async function callLocalLlm(
   if (!process.env.LOCAL_LLM_URL?.trim()) return null;
   const baseUrl = process.env.LOCAL_LLM_URL.trim().replace(/\/$/, '');
   const model = process.env.LOCAL_LLM_MODEL || 'llama3.1:8b';
+  if (localModelMissing(model)) return null;
 
   try {
     const res = await fetch(`${baseUrl}/chat/completions`, {
@@ -53,6 +75,10 @@ export async function callLocalLlm(
       signal: AbortSignal.timeout(options.timeoutMs ?? (Number(process.env.LOCAL_LLM_TIMEOUT_MS) || 30_000)),
     });
 
+    if (res.status === 404) {
+      noteLocalModelMissing(model);
+      return null;
+    }
     if (!res.ok) return null;
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
     return json.choices?.[0]?.message?.content?.trim() ?? null;
